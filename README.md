@@ -46,15 +46,9 @@ certbot's Route 53 plugin needs this policy. Replace `<HOSTED_ZONE_ID>` with the
 }
 ```
 
-## Build
+## Reference
 
-```sh
-./build.sh
-```
-
-The script writes `certbot-multidevice-arm64.tar`. The image is arm64 only.
-
-## Paths on the router
+### Paths on the router
 
 | Path | Purpose |
 |---|---|
@@ -65,7 +59,7 @@ The script writes `certbot-multidevice-arm64.tar`. The image is arm64 only.
 
 If `/etc/letsencrypt` doesn't persist, every restart requests every certificate again and you hit Let's Encrypt rate limits.
 
-## Environment variables
+### Environment variables
 
 | Variable | Required | Default | Description |
 |---|---|---|---|
@@ -88,7 +82,17 @@ If `/etc/letsencrypt` doesn't persist, every restart requests every certificate 
 The script validates the configuration at start and exits with an error if a check fails.
 `DOMAIN_SUFFIX` must be a lowercase domain with at least two labels. The script lowercases each `DEVICES` entry. Each entry must be a host name with at least two labels that ends in `.` followed by `DOMAIN_SUFFIX`. `SSH_USER` may contain only `a-z`, `0-9`, `_`, and `-`. Each `SERVICES` entry may contain only `a-z`, `0-9`, and `-`. `SSH_PORT` and both interval variables must be numbers.
 
-## Deploy
+## Procedures
+
+### Build
+
+```sh
+./build.sh
+```
+
+The script writes `certbot-multidevice-arm64.tar`. The image is arm64 only.
+
+### Deploy
 
 1. Create a key pair. Git ignores `secrets/`.
 
@@ -121,6 +125,24 @@ The script validates the configuration at start and exits with an error if a che
 8. Start the container. The example script sets `STAGING=Y`, so the first deployment uses staging certificates.
 9. When the staging certificates deploy, remove the `STAGING` entry from the `certbot` env list, then remove and add the container again. RouterOS reads the env list only when you add the container.
 
+### Upgrade
+
+Stop every container before you add the new image. See [Upgrade fails with `Text file busy`](#upgrade-fails-with-text-file-busy).
+
+1. Upload the new tar.
+2. Stop every container with `/container stop [find]`.
+3. Remove the certbot container.
+4. Add it again with the same settings. Wait until its status is `stopped`.
+5. Start all containers.
+
+### Remove
+
+1. Stop the container with `/container stop [find where comment="certbot-multidevice"]`.
+2. Remove the container with `/container remove [find where comment="certbot-multidevice"]`.
+3. Remove the env list, the mount list, the veth, and its bridge port.
+4. Delete `/storage/container-data/certbot` to discard the certificates, the ACME account, and the private key.
+5. On each device, remove the `certbot` user and group, and the `le-*` certificates.
+
 ## Verify
 
 1. On the router, read the container log. `logging=yes` sends it to the router log.
@@ -139,27 +161,45 @@ The script validates the configuration at start and exits with an error if a che
 
 To test one pass without waiting, set `RUN_ONCE=Y` and add the container again. The container exits when the pass ends.
 
-## Upgrade
+## Gotchas and debugging
 
-If other containers on the router use the same Debian base, stop all of them before you add the new image.
-When a container that shares a layer is running, extraction fails with `Text file busy`.
+### A device was reset and the deploy fails on its host key
 
-1. Upload the new tar.
-2. Stop every container with `/container stop [find]`.
-3. Remove the certbot container.
-4. Add it again with the same settings. Wait until its status is `stopped`.
-5. Start all containers.
+**Symptom.** The pass fails for a device after you reset it.
+**Cause.** The container pins each device's SSH host key on the first connection and checks it on later connections.
+**Fix.** Open `/container/shell` and delete the device's line from `/etc/letsencrypt/multidevice/known_hosts`.
 
-## Remove
+### Every restart requests every certificate again
 
-1. Stop the container with `/container stop [find where comment="certbot-multidevice"]`.
-2. Remove the container with `/container remove [find where comment="certbot-multidevice"]`.
-3. Remove the env list, the mount list, the veth, and its bridge port.
-4. Delete `/storage/container-data/certbot` to discard the certificates, the ACME account, and the private key.
-5. On each device, remove the `certbot` user and group, and the `le-*` certificates.
+**Symptom.** Let's Encrypt rate limits hit after a few restarts.
+**Cause.** `/etc/letsencrypt` does not persist.
+**Fix.** Mount `/storage/container-data/certbot/letsencrypt` at `/etc/letsencrypt`.
 
-## Notes
+### A certificate on a device disappears
 
-- The container pins each device's SSH host key on the first connection and checks it on later connections. If you reset a device, delete its line from `/etc/letsencrypt/multidevice/known_hosts` with `/container/shell`.
-- The container owns every certificate whose name starts with `le-`. It deletes any `le-*` certificate on the device that is not the current one.
-- The `certbot` user has the `ssh`, `ftp`, `read`, `write`, and `sensitive` policies. Anyone with the private key can change the device configuration, so keep `secrets/` private.
+**Symptom.** A certificate named `le-*` that you imported by hand is gone.
+**Cause.** The container owns every certificate whose name starts with `le-` and deletes each one that is not the current one.
+**Fix.** Give your own certificates another name prefix.
+
+### The staging certificate stays after you switch to production
+
+**Symptom.** Devices keep the staging certificate.
+**Cause.** `STAGING=Y` is still in the env list. RouterOS reads an env list only when you add the container.
+**Fix.** Remove the `STAGING` entry, then remove the container and add it again.
+
+### Upgrade fails with `Text file busy`
+
+**Symptom.** Extraction of the new image fails with `Text file busy`.
+**Cause.** A running container shares a layer with the new image.
+**Fix.** Stop every container, remove the certbot container, add it again, wait for `stopped`, then start all containers.
+
+### The private key grants device access
+
+**Symptom.** Anyone who holds `id_ed25519` can change the device configuration.
+**Cause.** The `certbot` user has the `ssh`, `ftp`, `read`, `write`, and `sensitive` policies.
+**Fix.** Keep `secrets/` private, and set `containerAddr` in `rsc/00-device-certbot-user.rsc` so the user can log in only from the container.
+
+## Related
+
+- [RouterOS container documentation](https://help.mikrotik.com/docs/display/ROS/Container)
+- [mikrotik-gNMI](https://github.com/n4tash4/mikrotik-gNMI): reads certbot's files for its TLS certificate
